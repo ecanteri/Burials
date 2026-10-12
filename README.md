@@ -105,7 +105,7 @@ The scripts are intended to be run sequentially, executing them in numerical ord
 
 ## Input Data
 
-All original genetic datasets are placed in the Data/Raw/ directory.
+All original genetic datasets are placed in the Data/Ancestry/ directory. The Burials.csv data table contain the information about the grave individuals, including accession numbers, locations, burial traits, and associated ancestry and mobility estimates.  
 
 ## Output
 
