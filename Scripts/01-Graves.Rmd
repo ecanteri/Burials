@@ -6,11 +6,12 @@ editor_options:
 ```{r, message=FALSE, warning=FALSE, include=FALSE}
 library(data.table)
 library(ggplot2)
+library(ggpattern)
 library(terra)
 library(sf)
 library(inlabru)
-library(INLA)
-library(fmesher)
+# library(INLA)
+# library(fmesher)
 library(pbapply)
 library(mobest)
 library(webshot)
@@ -37,8 +38,8 @@ Let's first input the data. We are going to transform characters to factors for 
 ## Data table
 
 ```{r, message=FALSE, warning=FALSE}
-# graves <- fread("./EAA2024_burial_rite_data.csv", stringsAsFactors = F, na.strings = "\\N")
-graves <- fread("./Data/Burial.csv", na.strings = "")
+graves <- fread("/Users/msb290/Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/Graves/Data/EAA2024_burial_rite_data.csv", stringsAsFactors = F, na.strings = "\\N")
+# graves <- fread("./Data/Burial.csv", na.strings = "")
 graves$DepositionType <- as.factor(graves$DepositionType)
 graves$BodyPositioning <- as.factor(graves$BodyPositioning)
 graves$BurialSide <- as.factor(graves$BurialSide)
@@ -67,7 +68,9 @@ factor_to_binomial <- function(d){
 
 factor_to_binomial(graves)
 str(graves)
-fwrite(graves, "./Burial.csv")
+
+# Write to file
+# fwrite(graves, "./Burial.csv")
 ```
 
 Also, for the Burial Side variable, we have a level called "left?" in the original data table, what should we do with this? Can we group this with the left or not? For now I grouped it because it consists of just 5 records, but we can decide later whether we should keep it separate or not.
@@ -419,8 +422,8 @@ The next step is to pair the grave individuals with human ancestry and mobility 
 
 ```{r, message=FALSE, warning=FALSE}
 ## Ancestry
-ancestry <- fread("./Data/combined.tsv")
-info <- fread("./Data/neo.impute.1000g.sampleInfo_clusterInfo.txt")
+ancestry <- fread("./Data/Ancestry/combined.tsv")
+info <- fread("./Data/Ancestry/neo.impute.1000g.sampleInfo_clusterInfo.txt")
 ancestry2 <- melt(ancestry, id.vars = 1:4, measure.vars = 5:13, variable.name = "ANCE")
 ancestry2 <- merge(ancestry2, info[, .(sampleId, country, region, groupLabel, clusterAlias)], by.x = "IND", by.y = "sampleId")
 ggplot(data = ancestry2, aes(x = forcats::fct_reorder(IND, TIME, .desc = T), y = value, color = ANCE, fill = ANCE)) +
@@ -435,8 +438,8 @@ ggplot(data = ancestry2, aes(x = forcats::fct_reorder(IND, TIME, .desc = T), y =
 
 ## Mobility
 # ov <- fread("~/Documents/Postdoc/mobest/tables/Dataset_S3.csv")
-ov2 <- fread("./Data/mobility_estimates_250y_retrospecive_distance.csv")
-info <- fread("./Data/Dataset_S1.csv")
+ov2 <- fread("./Data/Ancestry/mobility_estimates_250y_retrospecive_distance.csv")
+info <- fread("./Data/Ancestry/Dataset_S1.csv")
 mobility <- merge(ov2, info, by = "Sample_ID", all.x = T)
 rm(ov, ov2, info)
 # remove modern individuals
@@ -828,3 +831,211 @@ length(which(graves$AncestryMatch_distance > 5000))
 ```
 
 We have now all the data ready to be analysed, but we still need to set up the inlabru model.
+
+### Cross-validation
+
+We have now assigned ancestry and mobility values to all grave individuals for which tat was possible. Now we are going to test whether that assignment is valid. To do so, we are going to test different sizes of the spatiotemporal bubble, by trying different combinations of space and time distances, on the individuals for which we know the ancestry composition. We are going to assign the ancestry values based on up to 4 of the closest individuals, and then measure how close the assigned value is to the observed one.
+
+```{r ancestry cross-validation}
+# Get IDs
+aid <- graves[aDNAID %in% ancestry$IND]$aDNAID
+# Subset ancestry table to get observed values
+obs_ance <- ancestry[IND %in% aid]
+# Subset grave individuals that match with ancestry individuals
+obs_grave <- graves[aDNAID %in% ancestry$IND]
+
+# Transform to spatial points
+gr_pnts <- project(vect(x = obs_grave[, .(Longitude, Latitude, aDNAID, Num, YearBP)],
+                        geom = c("Longitude", "Latitude"), crs = crs(rast())),
+                   proj)
+ance_pnts <- project(vect(ancestry[, .(LON, LAT, IND, TIME)], 
+                          geom = c("LON", "LAT"),
+                          crs = crs(rast())),
+                     proj)
+
+# Build a combination of spatial and temporal distances to test for
+tdist <- seq(100, 500, 50)
+gdist <- seq(100, 500, 50)
+sample_dist <- expand.grid(tdist, gdist)
+colnames(sample_dist) <- c("tdist", "gdist")
+
+# Calculate euclidean distance in space
+spatdists <- distance(gr_pnts, ance_pnts, unit = "km")
+
+# Calculate euclidean distance in time
+pairs <- expand.grid(gr_pnts$YearBP, ance_pnts$TIME)
+tempdists <- apply(pairs, 1, function(r) sqrt(sum((r[1] - r[2])^2)))
+tempdists <- matrix(tempdists, 
+                    nrow = length(gr_pnts$YearBP), 
+                    ncol = length(ance_pnts$TIME))
+
+# spatiotemporal distances (euclidean with km == year)
+st_dists <- sqrt((spatdists + tempdists)^2)
+
+# Loop through each combination of space and time sizes
+set.seed(1234)
+crossv <- pblapply(1:nrow(sample_dist), function(r){
+  
+  # Get the individuals within the specific spatial and temporal distances
+  d <- apply(spatdists, 1, function(x) which(x <= sample_dist$gdist[r]))
+  t <- apply(tempdists, 1, function(x) which(x <= sample_dist$tdist[r]))
+  
+  # Extract the individuals that are within both space and time distance limits
+  prod <- lapply(1:length(d), function(x) which(d[[x]] %in% t[[x]]))
+  prod_idx <- lapply(1:length(prod), function(x) d[[x]][prod[[x]]]) # get index
+  
+  # Sort distances within the spatiotemporal radius
+  dists <- lapply(1:length(prod_idx), function(i) {
+    v <- st_dists[i, prod_idx[[i]]]
+    names(v) <- prod_idx[[i]]
+    return(sort(v))
+  })
+  
+  # Get ancestry individuals ID (up to 4 of the closest ones)
+  ance_ids <- lapply(1:length(dists), function(x){
+    if(length(dists[[x]]) >= 1){
+      ix <- as.numeric(names(dists[[x]]))[1:4]
+      ix <- ix[!is.na(ix)]
+      return(ancestry$IND[ix])
+    } else {
+      return(NA)
+    }
+  })
+  
+  # Extract ancestry values
+  ance <- paste0("ANCE", 1:9)
+  ance_lookup <- ancestry[, .(IND, ANCE1, ANCE2, ANCE3, ANCE4, ANCE5, ANCE6, ANCE7, ANCE8, ANCE9)]
+  ance_v2 <- rbindlist(pblapply(ance_ids, function(x){
+    adf <- ance_lookup[IND %in% x]
+    if(nrow(adf) > 1){
+      return(as.data.table(matrix(colMeans(adf[, ..ance], na.rm = T), nrow = 1, dimnames = list(NULL, ance))))
+    } else if(nrow(adf) == 1){
+      return(adf[, ..ance])
+    } else {
+      return(data.table(ANCE1 = as.numeric(NA), 
+                        ANCE2 = as.numeric(NA), 
+                        ANCE3 = as.numeric(NA), 
+                        ANCE4 = as.numeric(NA), 
+                        ANCE5 = as.numeric(NA), 
+                        ANCE6 = as.numeric(NA), 
+                        ANCE7 = as.numeric(NA), 
+                        ANCE8 = as.numeric(NA), 
+                        ANCE9 = as.numeric(NA)))
+    }
+  }))
+  return(cbind(sample_dist[r,], ance_v2[, IND := obs_grave[, .(aDNAID)]]))
+})
+```
+
+We have now assigned ancestry values to grave individuals while testing for different spatiotemporal sizes. The next step is to determine how close the assigned values get to the observe ones, and which spatiotemporal size performs best.
+
+We are going to keep only the ancestry proportions we use in the models so EHG (ANCE2), WHG (ANCE4), CHG (ANCE8), LVN (ANCE6).
+
+```{r diff ance}
+# Keep only selected ancestries
+crossv <- pblapply(crossv, function(i) i[, c("tdist", "gdist", "EHG" = "ANCE2", "WHG" = "ANCE4", "CHG" = "ANCE8", "LVN" = "ANCE6", "IND")])
+# Create a new variable for the combination of spatial and temporal size
+crossv <- pblapply(crossv, function(i) setDT(i)[, SPT_COMBI := paste(gdist, tdist, sep = "_")])
+# Change the names in the observed ancestry data set before merging
+obs_ance <- obs_ance[, .(IND, EHG = ANCE2, WHG = ANCE4, CHG = ANCE8, LVN = ANCE6)]
+# Merge data sets
+ance_diff <- pblapply(crossv, function(i) merge(i, obs_ance, by = "IND", all.x = T))
+# Calculate difference in ancestry proportions between estimated and observed
+ance_diff <- rbindlist(ance_diff)
+ance_diff[, EHG_Delta := ANCE2 - EHG]
+ance_diff[, WHG_Delta := ANCE4 - WHG]
+ance_diff[, CHG_Delta := ANCE8 - CHG]
+ance_diff[, LVN_Delta := ANCE6 - LVN]
+
+# Summary
+summary(ance_diff[, .(SPT_COMBI, IND, EHG_Delta, WHG_Delta, CHG_Delta, LVN_Delta)])
+```
+
+Now that we have the full data set of comparison between estimated and observed we can plot to see which combination of size in space and time estimates ancestry the best.
+
+```{r plot ance heatmap}
+# Filter data set to keep only important variables and melt to long table
+heatmap <- ance_diff[, .(SPT_COMBI, IND, EHG_Delta, WHG_Delta, CHG_Delta, LVN_Delta)]
+heatmap <- melt(heatmap, measure.vars = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta"), value.name = "Difference", variable.name = "Ancestry")
+heatmap$Ancestry <- factor(heatmap$Ancestry, levels = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta"), labels = c("EHG", "WHG", "CHG", "LVN"))
+
+# Plot
+pa1 <- ggplot(data = heatmap) +
+  geom_tile(aes(y = SPT_COMBI, x = IND, fill = Difference), colour = alpha("black", 0.1)) +
+  scale_fill_gradientn("Difference", colors = pals::coolwarm(100)) +
+  facet_wrap(~Ancestry) +
+  theme_classic() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("Individual") +
+  ylab("Spatiotemporal size combination")
+
+png(filename = "/Users/msb290/Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/Graves/Figures/Supplementary/ancestry_heatmap.png", width = 22, height = 20, units = 'in', res = 330)
+pa1
+dev.off()
+```
+
+We have plotted each individual for all the different combinations and the difference between estimated and observed within a heatmap for each ancestry. Now we can try with boxplots.
+
+```{r plot ance boxplot}
+ggplot(data = heatmap) +
+  geom_boxplot(aes(x = SPT_COMBI, y = Difference), outliers = T) +
+  facet_wrap(~Ancestry) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("Spatiotemporal size combination")
+
+# Boxplot
+pa2 <- ggplot(data = heatmap) +
+  geom_boxplot(aes(x = SPT_COMBI, y = Difference), outliers = FALSE) +
+  facet_wrap(~Ancestry) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  xlab("Spatiotemporal size combination")
+
+png(filename = "/Users/msb290/Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/Graves/Figures/Supplementary/ancestry_boxplot.png", width = 20, height = 16, units = 'in', res = 330)
+pa2
+dev.off()
+```
+
+Due to the high number of outliers, the final boxplot removes them from visualization.
+
+#### Metrics
+
+Now let's summarize the results in one or two metrics. I am going to look at the variance and SD across all cross-validation samples and the average bias to the truth for each configuration.
+
+```{r metrics configurations}
+# Overall ancestry difference across cross-validation
+variance_tot <- ance_diff[, sapply(.SD, var, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
+sd_tot <- ance_diff[, sapply(.SD, sd, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
+mean_tot <- ance_diff[, sapply(.SD, mean, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
+median_tot <- ance_diff[, sapply(.SD, median, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
+metrics_tot <- data.table(cbind(mean_tot, median_tot, sd_tot, variance_tot))
+colnames(metrics_tot) <- c("Mean", "Median", "SD", "Variance")
+metrics_tot[, Ancestry_Diff := c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
+
+# For each configuration
+metrics_config <- heatmap[, lapply(.SD, function(x) list(mean = mean(x, na.rm = T), median = median(x, na.rm = T), SD = sd(x, na.rm = T), variance = var(x, na.rm = T))), .SDcols = "Difference", by = "SPT_COMBI"]
+metrics_config[, Metric := rep(c("Mean", "Median", "SD", "Variance"), length(unique(metrics_config$SPT_COMBI)))]
+metrics_config[, Difference := unlist(Difference)]
+metrics_config <- metrics_config[order(Difference, Metric)]
+metrics_config$SPT_COMBI <- factor(metrics_config$SPT_COMBI, levels = metrics_config[Metric == "Mean"][, SPT_COMBI])
+# metrics_config2 <- cbind(metrics_config[Metric == "Mean", "Difference"],
+#       metrics_config[Metric == "Median", "Difference"],
+#       metrics_config[Metric == "SD", "Difference"],
+#       metrics_config[Metric == "Variance", "Difference"])
+# colnames(metrics_config2) <- c("Mean", "Median", "SD", "Variance")
+# metrics_config2 <- setDT(metrics_config2)[, Configuration := unique(metrics_config$SPT_COMBI)]
+# metrics_config <- metrics_config2
+# rm(metrics_config2)
+
+# Plot for each configuration# Plot for each configuration
+pa3 <- ggplot(data = metrics_config[Metric %in% c("Mean", "SD")]) +
+  geom_bar(aes(x = SPT_COMBI, y = Difference, fill = Difference), 
+           stat = "identity", 
+           color = "black",
+           fill = "grey90", 
+           width = 1) +
+  facet_wrap(~Metric, scales = "free", ncol = 1, nrow = 2) +
+  xlab("Configuration") +
+  ylab("Bias to the truth") +
+  theme_light() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
