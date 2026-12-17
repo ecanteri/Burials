@@ -942,13 +942,17 @@ obs_ance <- obs_ance[, .(IND, EHG = ANCE2, WHG = ANCE4, CHG = ANCE8, LVN = ANCE6
 ance_diff <- pblapply(crossv, function(i) merge(i, obs_ance, by = "IND", all.x = T))
 # Calculate difference in ancestry proportions between estimated and observed
 ance_diff <- rbindlist(ance_diff)
-ance_diff[, EHG_Delta := ANCE2 - EHG]
-ance_diff[, WHG_Delta := ANCE4 - WHG]
-ance_diff[, CHG_Delta := ANCE8 - CHG]
-ance_diff[, LVN_Delta := ANCE6 - LVN]
+ance_diff <- ance_diff[, .(IND, gdist, tdist, SPT_COMBI, EHG_est = ANCE2, WHG_est = ANCE4, CHG_est = ANCE8, LVN_est = ANCE6, EHG_obs = EHG, WHG_obs = WHG, CHG_obs = CHG, LVN_obs = LVN)]
+ance_diff[, EHG_Delta := EHG_est - EHG_obs]
+ance_diff[, WHG_Delta := WHG_est - WHG_obs]
+ance_diff[, CHG_Delta := CHG_est - CHG_obs]
+ance_diff[, LVN_Delta := LVN_est - LVN_obs]
 
 # Summary
 summary(ance_diff[, .(SPT_COMBI, IND, EHG_Delta, WHG_Delta, CHG_Delta, LVN_Delta)])
+
+# Write to file
+fwrite(ance_diff, "./Data/Ancestry/AncestryAssignment_crossvalidation.csv")
 ```
 
 Now that we have the full data set of comparison between estimated and observed we can plot to see which combination of size in space and time estimates ancestry the best.
@@ -1002,7 +1006,22 @@ Due to the high number of outliers, the final boxplot removes them from visualiz
 Now let's summarize the results in one or two metrics. I am going to look at the variance and SD across all cross-validation samples and the average bias to the truth for each configuration.
 
 ```{r metrics configurations}
-# Overall ancestry difference across cross-validation
+# Variance of the ancestry results for each configuration
+ance_results_crossv <- melt(ance_diff[, .(IND, gdist, tdist, SPT_COMBI, EHG_est, WHG_est, CHG_est, LVN_est)], measure.vars = c("EHG_est", "WHG_est", "CHG_est", "LVN_est"))
+ance_results_crossv[, var(.SD, na.rm = T), .SDcols = "value", by = "SPT_COMBI"]
+
+ggplot(data = ance_results_crossv[, var(.SD, na.rm = T), .SDcols = "value", by = "SPT_COMBI"]) +
+  geom_bar(aes(x = reorder(SPT_COMBI, V1), y = V1), 
+           stat = "identity",
+           color = "black",
+           fill = "grey90", 
+           width = 1) +
+  xlab("Configuration") +
+  ylab("Variance of estimated ancestry values") +
+  theme_light() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Overall bias to the truth across cross-validation
 variance_tot <- ance_diff[, sapply(.SD, var, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
 sd_tot <- ance_diff[, sapply(.SD, sd, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
 mean_tot <- ance_diff[, sapply(.SD, mean, na.rm = T), .SDcols = c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
@@ -1011,31 +1030,94 @@ metrics_tot <- data.table(cbind(mean_tot, median_tot, sd_tot, variance_tot))
 colnames(metrics_tot) <- c("Mean", "Median", "SD", "Variance")
 metrics_tot[, Ancestry_Diff := c("EHG_Delta", "WHG_Delta", "CHG_Delta", "LVN_Delta")]
 
-# For each configuration
-metrics_config <- heatmap[, lapply(.SD, function(x) list(mean = mean(x, na.rm = T), median = median(x, na.rm = T), SD = sd(x, na.rm = T), variance = var(x, na.rm = T))), .SDcols = "Difference", by = "SPT_COMBI"]
-metrics_config[, Metric := rep(c("Mean", "Median", "SD", "Variance"), length(unique(metrics_config$SPT_COMBI)))]
+# Mean, SD, variance, and MSE of bias to the truth for each configuration
+metrics_config <- heatmap[, lapply(.SD, function(x) list(
+  mean = mean(x, na.rm = T), 
+  median = median(x, na.rm = T), 
+  SD = sd(x, na.rm = T), 
+  variance = var(x, na.rm = T), 
+  MSE = sum(x^2, na.rm = T)/.N)
+), 
+.SDcols = "Difference", by = "SPT_COMBI"]
+metrics_config[, Metric := rep(c("Mean", "Median", "SD", "Variance", "MSE"), length(unique(metrics_config$SPT_COMBI)))]
 metrics_config[, Difference := unlist(Difference)]
 metrics_config <- metrics_config[order(Difference, Metric)]
 metrics_config$SPT_COMBI <- factor(metrics_config$SPT_COMBI, levels = metrics_config[Metric == "Mean"][, SPT_COMBI])
-# metrics_config2 <- cbind(metrics_config[Metric == "Mean", "Difference"],
-#       metrics_config[Metric == "Median", "Difference"],
-#       metrics_config[Metric == "SD", "Difference"],
-#       metrics_config[Metric == "Variance", "Difference"])
-# colnames(metrics_config2) <- c("Mean", "Median", "SD", "Variance")
-# metrics_config2 <- setDT(metrics_config2)[, Configuration := unique(metrics_config$SPT_COMBI)]
-# metrics_config <- metrics_config2
-# rm(metrics_config2)
 
-# Plot for each configuration# Plot for each configuration
-pa3 <- ggplot(data = metrics_config[Metric %in% c("Mean", "SD")]) +
-  geom_bar(aes(x = SPT_COMBI, y = Difference, fill = Difference), 
+# Plot for each configuration
+pa3 <- ggplot(data = metrics_config[Metric %in% c("Mean", "SD", "MSE")]) +
+  geom_bar(aes(x = SPT_COMBI, y = Difference), 
            stat = "identity", 
            color = "black",
            fill = "grey90", 
            width = 1) +
-  facet_wrap(~Metric, scales = "free", ncol = 1, nrow = 2) +
+  facet_wrap(~Metric, scales = "free_y", ncol = 1, nrow = 3) +
   xlab("Configuration") +
-  ylab("Bias to the truth") +
+  ylab("Average across individuals") +
   theme_light() +
   theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Save plot
+png(filename = "/Users/msb290/Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/Graves/Figures/Supplementary/ancestry_biastotruth.png", width = 20, height = 16, units = 'in', res = 330)
+pa3
+dev.off()
+
+pa4 <- ggplot(data = metrics_config[Metric == "MSE"]) +
+  geom_bar(aes(x = reorder(SPT_COMBI, Difference), y = Difference), 
+           stat = "identity", 
+           color = "black",
+           fill = "grey90", 
+           width = 1) +
+  facet_wrap(~Metric, scales = "free_y", ncol = 1, nrow = 3) +
+  xlab("Spatiotemporal configuration") +
+  ylab("Squared error averaged across individuals") +
+  theme_light() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+# Save plot
+png(filename = "/Users/msb290/Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/Graves/Figures/Supplementary/ancestry_mse_all.png", width = 14, height = 8, units = 'in', res = 330)
+pa4
+dev.off()
+
+# For each ancestry
+ance_config <- heatmap[, lapply(.SD, function(x) list(
+  mean = mean(x, na.rm = T), 
+  median = median(x, na.rm = T), 
+  SD = sd(x, na.rm = T), 
+  variance = var(x, na.rm = T), 
+  MSE = sum(x^2, na.rm = T)/.N)
+), 
+.SDcols = "Difference", by = c("SPT_COMBI", "Ancestry")]
+ance_config[, Metric := rep(c("Mean", "Median", "SD", "Variance", "MSE"), length(unique(ance_config$SPT_COMBI))*4)]
+ance_config[, Difference := unlist(Difference)]
+
+pa5 <- ggplot(data = ance_config[Metric == "MSE"]) +
+  geom_bar(aes(x = reorder(SPT_COMBI, Difference), y = Difference), 
+           stat = "identity", 
+           color = "black",
+           fill = "grey90", 
+           width = 1) +
+  facet_wrap(~Ancestry, scales = "free_y", ncol = 2, nrow = 2) +
+  xlab("Spatiotemporal configuration") +
+  ylab("Squared error averaged across individuals") +
+  theme_light() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+png(filename = "/Users/msb290/Library/CloudStorage/OneDrive-UniversityofCopenhagen/Projects/Graves/Figures/Supplementary/ancestry_mse.png", width = 24, height = 10, units = 'in', res = 330)
+pa5
+dev.off()
+
+# metrics_config2 <- dcast(metrics_config, SPT_COMBI ~ Metric, value.var = "Difference")
+# ggplot(data = metrics_config2) +
+#   geom_bar(aes(x = SPT_COMBI, y = Mean), 
+#            stat = "identity", 
+#            color = "black",
+#            fill = "grey90", 
+#            width = 1) +
+#   geom_errorbar(aes(y = Mean, ymin = Mean - MSE, ymax = Mean + MSE, x = SPT_COMBI)) +
+#   xlab("Configuration") +
+#   ylab("Bias to the truth") +
+#   theme_light() +
+#   theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
 ```
